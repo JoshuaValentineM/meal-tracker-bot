@@ -51,6 +51,7 @@ type TargetCommand =
 const RECONNECT_BASE_DELAY_MS = 5_000;
 const RECONNECT_MAX_DELAY_MS = 60_000;
 const CONNECTION_ATTEMPT_TIMEOUT_MS = 60_000;
+const PROCESSED_MESSAGE_ID_LIMIT = 500;
 
 type WhatsAppAuthBackend = 'filesystem' | 'supabase';
 
@@ -79,6 +80,7 @@ export class WhatsAppService {
   private lastDisconnectCode: number | null;
   private lastDisconnectMessage: string | null;
   private qrGeneratedAt: string | null;
+  private readonly processedMessageKeys: Set<string>;
 
   constructor() {
     this.socket = null;
@@ -106,6 +108,7 @@ export class WhatsAppService {
     this.lastDisconnectCode = null;
     this.lastDisconnectMessage = null;
     this.qrGeneratedAt = null;
+    this.processedMessageKeys = new Set();
   }
 
   public async initialize(): Promise<void> {
@@ -380,6 +383,33 @@ export class WhatsAppService {
     this.connectionAttemptTimer = null;
   }
 
+  /**
+   * Returns true if this message was already handled, otherwise records it.
+   * The key is recorded before any async work so a second delivery arriving
+   * while the first is still being analyzed is also skipped.
+   */
+  private isDuplicateMessage(message: WAMessage): boolean {
+    const id = message.key.id;
+    if (!id) {
+      return false;
+    }
+
+    const key = `${this.normalizeJid(message.key.remoteJid) ?? ''}|${id}`;
+    if (this.processedMessageKeys.has(key)) {
+      return true;
+    }
+
+    this.processedMessageKeys.add(key);
+    if (this.processedMessageKeys.size > PROCESSED_MESSAGE_ID_LIMIT) {
+      const oldest = this.processedMessageKeys.values().next().value;
+      if (oldest !== undefined) {
+        this.processedMessageKeys.delete(oldest);
+      }
+    }
+
+    return false;
+  }
+
   private isCurrentSocket(socket: WASocket, generation: number): boolean {
     return this.socket === socket && this.socketGeneration === generation;
   }
@@ -419,10 +449,15 @@ export class WhatsAppService {
     const mentionedIds = this.getMentionedIds(message);
 
     console.log(
-      `[message] fromMe=${fromMe} group=${isGroup} chat="${normalizedRemoteJid}" body="${body}" hasMedia=${hasMedia} mentions=${JSON.stringify(mentionedIds)}`
+      `[message] id=${message.key.id ?? 'none'} fromMe=${fromMe} group=${isGroup} chat="${normalizedRemoteJid}" body="${body}" hasMedia=${hasMedia} mentions=${JSON.stringify(mentionedIds)}`
     );
 
     if (!remoteJid || !isGroup || fromMe) {
+      return;
+    }
+
+    if (this.isDuplicateMessage(message)) {
+      console.log(`Ignoring duplicate delivery of message ${message.key.id} in "${normalizedRemoteJid}".`);
       return;
     }
 
