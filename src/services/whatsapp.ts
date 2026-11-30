@@ -410,6 +410,29 @@ export class WhatsAppService {
     return false;
   }
 
+  /**
+   * WhatsApp sends an HD photo/video as two messages: a standard-quality
+   * parent, then an HD child linked to it via messageAssociation. Only the
+   * child carries the association, so skipping it leaves one log per photo.
+   */
+  private isHdDualUploadChild(message: WAMessage): boolean {
+    const hdTypes = new Set<number>([
+      proto.MessageAssociation.AssociationType.HD_IMAGE_DUAL_UPLOAD,
+      proto.MessageAssociation.AssociationType.HD_VIDEO_DUAL_UPLOAD,
+    ]);
+    const raw = message.message;
+    const contexts = [
+      raw?.messageContextInfo,
+      raw?.associatedChildMessage?.message?.messageContextInfo,
+      normalizeMessageContent(raw)?.messageContextInfo,
+    ];
+
+    return contexts.some((context) => {
+      const type = context?.messageAssociation?.associationType;
+      return type !== null && type !== undefined && hdTypes.has(type);
+    });
+  }
+
   private isCurrentSocket(socket: WASocket, generation: number): boolean {
     return this.socket === socket && this.socketGeneration === generation;
   }
@@ -458,6 +481,14 @@ export class WhatsAppService {
 
     if (this.isDuplicateMessage(message)) {
       console.log(`Ignoring duplicate delivery of message ${message.key.id} in "${normalizedRemoteJid}".`);
+      return;
+    }
+
+    if (this.isHdDualUploadChild(message)) {
+      console.log(
+        `Ignoring HD copy ${message.key.id} in "${normalizedRemoteJid}" ` +
+          '(the standard-quality version of this photo/video is handled instead).'
+      );
       return;
     }
 
